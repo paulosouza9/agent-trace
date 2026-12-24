@@ -139,6 +139,7 @@ class TestIsSensitive(unittest.TestCase):
             ".git-credentials",
             ".config/gh/hosts.yml",
             ".gnupg/private-keys-v1.d/0A1B.key",
+            ".gnupg/openpgp-revocs.d/0A1B.rev",
             ".gnupg/secring.gpg",
             "id_ecdsa",
             "id_dsa",
