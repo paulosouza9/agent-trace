@@ -3,9 +3,10 @@
 import io
 import json
 import tempfile
+import time
 import unittest
 
-from agent_trace.installed_packages import InstallTarget, install_targets, is_named
+from agent_trace.installed_packages import InstallTarget, first_named, install_targets
 from agent_trace.models import EventType, SessionMeta, TraceEvent
 from agent_trace.reviewability import (
     LinkedSession, Threshold, build_report, format_text, render_markdown,
@@ -69,6 +70,11 @@ class TestInstallTargets(unittest.TestCase):
             ("cargo add --git https://git.example/team/lib", "lib", "git", "git.example"),
             ("cargo add lib --git https://git.example/team/other", "lib", "git", "git.example"),
             ("bundle add lib --github team/lib", "lib", "git", "github.com"),
+            ("pip install -f https://wheels.example/ lib", "lib", "registry", "wheels.example"),
+            ("pip install --index-url HTTPS://pypi.corp.example/simple lib", "lib", "registry", "pypi.corp.example"),
+            ("PIP_EXTRA_INDEX_URL='https://pypi.org/simple https://pypi.corp.example/s' pip install lib", "lib",
+             "registry", "pypi.corp.example"),
+            ("cargo add lib --index https://github.com/team/registry-index", "lib", "registry", "github.com"),
         ):
             with self.subTest(command=command):
                 (target,) = install_targets(command)
@@ -81,9 +87,50 @@ class TestInstallTargets(unittest.TestCase):
             "pip install -i https://pypi.org/simple lib",
             "npm i lib --registry https://registry.npmjs.org/",
             "GOPROXY=https://proxy.golang.org,direct go get x.example/lib",
+            "GOPROXY=direct go get x.example/lib",
+            "PIP_INDEX_URL= pip install lib",
+            "cargo add lib --registry crates-io",
+            "cargo add lib --index https://github.com/rust-lang/crates.io-index",
         ):
             with self.subTest(command=command):
                 self.assertEqual([target.host for target in install_targets(command)], [""])
+
+    def test_a_source_without_a_host_to_read_is_unknown(self):
+        for command in (
+            'pip install --index-url "$CORP_INDEX" lib', "PIP_INDEX_URL=$CORP_INDEX pip install lib",
+            "pip install --index-url 'http://[::1]:8080/simple' lib", "pip install --no-index --find-links ./wheels lib",
+            "poetry add lib --source corp", "cargo add lib --registry corp", 'cargo add lib --git "$REPOSITORY"',
+        ):
+            with self.subTest(command=command):
+                self.assertEqual([(target.name, target.host) for target in install_targets(command)], [("lib", "unknown")])
+
+    def test_the_end_of_a_download_link_is_no_name(self):
+        # It can be a token. Only a file name, a repository or ``#egg=`` names the package.
+        for command in (
+            "pip install https://files.example/download/s3cret", "npm i https://files.example/t/s3cret",
+            "pip install 'https://files.example/t/s3cret?file=lib.zip'",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(install_targets(command), [])
+        (target,) = install_targets("pip install 'lib @ https://files.example/t/s3cret'")
+        self.assertEqual((target.name, target.source, target.host), ("lib", "url", "files.example"))
+
+    def test_long_commands_take_linear_time(self):
+        # At these lengths each took 5 seconds or more when its cost grew with the square of the length.
+        versions, letters = "-1.1" * 25_000, "a" * 100_000
+        for command in (
+            f"pip install 'a=={versions}'", f"pip install https://files.example/{versions}",
+            f"pip install -i {letters} x", f"PIP_INDEX_URL={letters} pip install x",
+            "sudo " * 100_000 + "pip install x", "A=1 " * 100_000 + "pip install x",
+            f"cargo add --git https://git.example/{letters * 2} " + "x " * 100_000,
+        ):
+            with self.subTest(command=command[:40]):
+                started = time.monotonic()
+                install_targets(command)
+                self.assertLess(time.monotonic() - started, 3)
+
+    def test_a_long_host_is_no_go_module(self):
+        self.assertEqual(install_targets(f"go get {'a.' * 1000}com/x"), [])
 
     def test_inside_a_longer_command(self):
         for command, expected in (
@@ -115,7 +162,7 @@ class TestInstallTargets(unittest.TestCase):
                 self.assertEqual(install_targets(command), [])
 
 
-class TestIsNamed(unittest.TestCase):
+class TestFirstNamed(unittest.TestCase):
     def test_whole_names(self):
         for name, ecosystem, text, expected in (
             ("requests", "pypi", "Add Requests.", True),
@@ -126,10 +173,17 @@ class TestIsNamed(unittest.TestCase):
             ("lib", "npm", "install @scope/lib please", False),
             ("github.com/gin-gonic/gin", "go", "build it with gin", True),
             ("github.com/go-chi/chi/v5", "go", "route with chi", True),
+            ("lib", "npm", "lib@2, ~lib or other", True),
+            ("lib", "npm", "see src/lib and lib-core", False),
             ("lib", "npm", "", False),
         ):
             with self.subTest(name=name, text=text):
-                self.assertIs(is_named(InstallTarget(name, "", ecosystem, "x"), [text]), expected)
+                target = InstallTarget(name, "", ecosystem, "x")
+                self.assertEqual(first_named([target], [(1.0, text)]), {target: 1.0} if expected else {})
+
+    def test_the_first_of_several_prompts(self):
+        lib, other = (InstallTarget(name, "", "npm", "npm") for name in ("lib", "other"))
+        self.assertEqual(first_named([lib, other], [(3.0, "lib"), (2.0, "Lib, please"), (1.0, "libs")]), {lib: 2.0})
 
 
 class TestReview(unittest.TestCase):
@@ -205,6 +259,34 @@ class TestReview(unittest.TestCase):
         out = io.StringIO()
         format_text(report, out)
         self.assertIn("Packages the session installed: zod\n", out.getvalue())
+
+    def test_the_result_is_that_of_the_install(self):
+        for command, code, expected in (
+            ("pip install x", 1, "failed"), ("sudo pip install x", 1, "failed"), ("bash -lc 'pip install x'", 1, "failed"),
+            ("cd web && npm i x", 0, "passed"), ("bash -lc 'cd web && npm i x'", 0, "passed"),
+            ("pip install x && false", 1, "unknown"), ("pip install x || true", 0, "unknown"),
+            ("bash -lc 'pip install x && false'", 1, "unknown"), ("bash -lc 'pip install x || true'", 0, "unknown"),
+            ("! pip install x", 0, "unknown"), ("pip install x", None, "unknown"),
+        ):
+            with self.subTest(command=command):
+                session_id = f"s{abs(hash((command, code)))}"
+                self.session(session_id, (command, code))
+                _, scope = self.review(session_id)
+                self.assertEqual([item["result"] for item in scope.facts["installed_packages"]], [expected])
+
+    def test_a_subagent_without_its_parent_has_no_prompt_from_a_person(self):
+        self.session("root", "Pad the string")
+        self.session("child", "Install left-pad please", ("npm i left-pad", 0), parent="root")
+        _, scope = self.review("child")
+        (item,) = scope.facts["installed_packages"]
+        self.assertEqual((item["named_in_prompt"], item["turn"]), (False, None))
+
+    def test_an_unknown_source_is_shown(self):
+        self.session("s", "Use zod", ("npm i zod --registry $CORP", 0))
+        report, _ = self.review("s")
+        out = io.StringIO()
+        format_text(report, out)
+        self.assertIn("Packages the session installed: zod (from an unknown source)\n", out.getvalue())
 
     def test_a_subagent_is_read_against_the_prompts_of_a_person(self):
         self.session("root", "Use zod")

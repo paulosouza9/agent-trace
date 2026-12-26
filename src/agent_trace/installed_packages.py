@@ -13,9 +13,10 @@ allows, so other text in the command, such as a credential in a URL, is not.
 
 from __future__ import annotations
 
+import math
 import re
-from collections.abc import Iterator, Sequence
-from dataclasses import dataclass
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass, replace
 from urllib.parse import urlsplit
 
 from .masked_exit import shell_script
@@ -28,7 +29,8 @@ class InstallTarget:
 
     ``version`` is the constraint as written, or "". ``source`` is
     ``registry``, ``git`` or ``url``. ``host`` is the host the package comes
-    from when that is not the default registry of the ecosystem, or "".
+    from when that is not the default registry of the ecosystem, or "". It is
+    ``unknown`` when the command sets another source without a host to read.
     """
 
     name: str
@@ -45,7 +47,8 @@ class _Manager:
 
     ``commands`` are the subcommands that install what they name. ``values``
     are the options whose value is the next word, ``index`` the ones whose
-    value is a registry URL, and ``environment`` the variables that hold one.
+    value says where packages come from, and ``environment`` the variables
+    that do.
     """
 
     ecosystem: str
@@ -63,12 +66,12 @@ def _commands(text: str) -> frozenset[tuple[str, ...]]:
     return frozenset(tuple(command.split()) for command in text.split(","))
 
 
-_PIP_INDEX = _words("-i --index-url --extra-index-url --index --default-index")
-_PIP_ENVIRONMENT = _words("PIP_INDEX_URL PIP_EXTRA_INDEX_URL")
-_UV_ENVIRONMENT = _words("UV_INDEX_URL UV_EXTRA_INDEX_URL UV_DEFAULT_INDEX UV_INDEX")
+_PIP_INDEX = _words("-i --index-url --extra-index-url --index --default-index -f --find-links")
+_PIP_ENVIRONMENT = _words("PIP_INDEX_URL PIP_EXTRA_INDEX_URL PIP_FIND_LINKS")
+_UV_ENVIRONMENT = _words("UV_INDEX_URL UV_EXTRA_INDEX_URL UV_DEFAULT_INDEX UV_INDEX UV_FIND_LINKS")
 _NPM_ENVIRONMENT = _words("npm_config_registry NPM_CONFIG_REGISTRY")
 _UV_VALUES = _words(
-    "-e --editable -f --find-links -r --requirements -c --constraints -p --python --project --directory --group --optional"
+    "-e --editable -r --requirements -c --constraints -p --python --project --directory --group --optional"
     " --extra --tag --branch --rev --package --script -m --marker --bounds --index-strategy --keyring-provider"
     " --resolution --prerelease --exclude-newer --link-mode -C --config-setting --cache-dir --config-file --color"
     " -P --upgrade-package --refresh-package --reinstall-package --no-build-package --no-binary-package"
@@ -77,7 +80,7 @@ _MANAGERS: dict[str, _Manager] = {
     "pip": _Manager(
         "pypi", _commands("install"),
         _words(
-            "-e --editable -f --find-links -r --requirement -c --constraint -t --target --platform --python-version"
+            "-e --editable -r --requirement -c --constraint -t --target --platform --python-version"
             " --implementation --abi --root --prefix --src --upgrade-strategy --no-binary --only-binary"
             " --progress-bar --report --trusted-host --cert --client-cert --cache-dir --log --proxy --retries"
             " --timeout --exists-action -C --config-settings --global-option --python --root-user-action"
@@ -93,7 +96,8 @@ _MANAGERS: dict[str, _Manager] = {
     ),
     "poetry": _Manager(
         "pypi", _commands("add"),
-        _words("-G --group -E --extras --python --platform --source --markers -C --directory -P --project"),
+        _words("-G --group -E --extras --python --platform --markers -C --directory -P --project"),
+        _words("--source"),
     ),
     "pdm": _Manager("pypi", _commands("add"), _words("-G -dG --group -p --project -L --lockfile --venv")),
     "pipenv": _Manager(
@@ -128,10 +132,10 @@ _MANAGERS: dict[str, _Manager] = {
     "cargo": _Manager(
         "cargo", _commands("add,install"),
         _words(
-            "-F --features --rename --branch --tag --rev --registry -p --package --target --manifest-path --color"
+            "-F --features --rename --branch --tag --rev -p --package --target --manifest-path --color"
             " --config -Z --version --vers --root --bin --example -j --jobs --profile --target-dir --base"
         ),
-        _words("--index"),
+        _words("--index --registry"),
     ),
     "go": _Manager(
         "go", _commands("get,install"),
@@ -151,10 +155,17 @@ _MANAGERS: dict[str, _Manager] = {
 _DEFAULT_HOSTS = {
     "pypi": _words("pypi.org pypi.python.org files.pythonhosted.org"),
     "npm": _words("registry.npmjs.org registry.yarnpkg.com"),
-    "cargo": _words("crates.io index.crates.io github.com"),
+    "cargo": _words("crates.io index.crates.io"),
     "go": _words("proxy.golang.org"),
     "rubygems": _words("rubygems.org"),
 }
+# Values that name the default registry, or for Go the module's own host.
+_DEFAULT_SOURCES = _words("pypi crates-io direct off https://github.com/rust-lang/crates.io-index")
+# A match starts only at the first letter of the scheme, which keeps the search linear.
+_INDEX_URL = re.compile(r"(?<![a-z+])[a-z+]+://\S+", re.IGNORECASE)
+
+# The ``host`` of a package from a source the command sets without a host to read.
+UNKNOWN_HOST = "unknown"
 
 _ENV_ASSIGN = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)", re.DOTALL)
 _PIP = re.compile(r"pip[0-9.]*")
@@ -166,7 +177,7 @@ _NAMES = {
     "pypi": re.compile(_PLAIN),
     "npm": re.compile(rf"(?:@{_PLAIN}/)?[A-Za-z0-9_][A-Za-z0-9._-]{{0,99}}"),
     "cargo": re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}"),
-    "go": re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:/[A-Za-z0-9._~-]{1,100}){0,8}"),
+    "go": re.compile(r"[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63}){1,8}(?:/[A-Za-z0-9._~-]{1,100}){0,8}"),
     "rubygems": re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,99}"),
 }
 _REPOSITORY = re.compile(rf"{_PLAIN}/{_PLAIN}")
@@ -176,8 +187,18 @@ _PYPI_REQUIREMENT = re.compile(
 _PYPI_DIRECT = re.compile(rf"(?P<name>{_PLAIN})(?:\[[A-Za-z0-9._, -]*\])?\s*@\s*(?P<url>[a-z+]+://.+)", re.DOTALL)
 _URL = re.compile(r"(?:git\+)?[a-z]+://|git@[^/]+:")
 _NPM_HOSTS = {"github": "github.com", "gitlab": "gitlab.com", "bitbucket": "bitbucket.org"}
-# ``-1.0-py3-none-any.whl``: the version and what follows it in the name of an archive.
-_ARCHIVE = re.compile(r"(?:-v?[0-9]+\.[0-9][^/]*)?\.(?:tar\.gz|tgz|tar\.bz2|zip|whl|gem|crate)$")
+_ARCHIVE_SUFFIXES = (".tar.gz", ".tgz", ".tar.bz2", ".zip", ".whl", ".gem", ".crate")
+_ARCHIVE_VERSION = re.compile(r"-v?[0-9]+\.[0-9]")
+
+
+def _archive_stem(last: str) -> str:
+    """Return the name in ``lib-1.0-py3-none-any.whl``, or *last* when it is no archive."""
+    suffix = next((suffix for suffix in _ARCHIVE_SUFFIXES if last.endswith(suffix)), "")
+    if not suffix:
+        return last
+    stem = last[:-len(suffix)]
+    version = _ARCHIVE_VERSION.search(stem)
+    return stem[:version.start()] if version else stem
 
 
 def _host(url: str) -> str:
@@ -197,14 +218,17 @@ def _url_name(url: str) -> str:
     if egg:
         return egg[1]
     last = path.partition("?")[0].rstrip("/").rsplit("/", 1)[-1]
-    name = _ARCHIVE.sub("", re.sub(r"@.*$", "", last).removesuffix(".git"))
+    if not url.startswith(("git", "ssh:")) and ".git" not in last and not last.endswith(_ARCHIVE_SUFFIXES):
+        # The last part of a download link can be a token, so only a file name names the package.
+        return ""
+    name = _archive_stem(re.sub(r"@.*$", "", last).removesuffix(".git"))
     return name if re.fullmatch(_PLAIN, name) else ""
 
 
 def _from_url(url: str, name: str, ecosystem: str, manager: str) -> InstallTarget | None:
-    host = _host(url.removeprefix("git+"))
+    host = _host(url.removeprefix("git+")) or UNKNOWN_HOST
     name = name or _url_name(url)
-    if not host or not name:
+    if not name:
         return None
     path = url.partition("#")[0].partition("?")[0]
     git = url.startswith(("git", "ssh:")) or ".git" in path.rsplit("/", 1)[-1]
@@ -222,7 +246,7 @@ def _pypi(word: str) -> tuple[str, str, str]:
         return direct["name"], "", direct["url"]
     match = _PYPI_REQUIREMENT.fullmatch(word)
     # ``dist.whl`` and ``src/pkg`` are files, ``foo@^1.2`` is Poetry's form.
-    if not match or _ARCHIVE.search(word):
+    if not match or word.endswith(_ARCHIVE_SUFFIXES):
         return "", "", ""
     return match["name"], (match["version"] or "").removeprefix("@"), ""
 
@@ -273,12 +297,19 @@ def _target(word: str, ecosystem: str, manager: str, index: str) -> InstallTarge
     return InstallTarget(name, _version(version), ecosystem, manager, host=index)
 
 
-def _index_host(url: str, ecosystem: str) -> str:
-    """Return the host of a registry option's value, or "" for the default one."""
-    # uv takes ``name=URL`` and Go a list with ``,`` and ``|``.
-    found = re.search(r"[a-z+]+://[^\s,|]+", url)
-    host = _host(found[0].removeprefix("sparse+")) if found else ""
-    return "" if host in _DEFAULT_HOSTS[ecosystem] else host
+def _index_host(value: str, ecosystem: str) -> str:
+    """Return the host in the value of a registry option.
+
+    "" stands for the default registry, and ``unknown`` for a value without a
+    host to read, such as ``$INDEX``, a registry's name or a local folder.
+    """
+    # The value can be a list, for Go with ``,`` and ``|``. uv also takes ``name=URL``.
+    for part in re.split(r"[\s,|]+" if ecosystem == "go" else r"\s+", value):
+        found = _INDEX_URL.search(part)
+        host = _host(found[0].removeprefix("sparse+")) if found else ""
+        if part and part.lower() not in _DEFAULT_SOURCES and host not in _DEFAULT_HOSTS[ecosystem]:
+            return host or UNKNOWN_HOST
+    return ""
 
 
 def _manager_words(words: list[str]) -> tuple[str, list[str]] | None:
@@ -346,20 +377,37 @@ _PREFIXES = frozenset({"sudo", "env", "command", "time", "nohup"})
 _SUDO_VALUES = frozenset({"-u", "--user", "-g", "--group"})
 
 
-def _installs(words: list[str]) -> Iterator[InstallTarget]:
+def _unwrap(words: list[str]) -> tuple[dict[str, str], list[str]]:
+    """Return the variables set for a command, and the command without ``sudo`` and the like."""
     environment: dict[str, str] = {}
     prefixed = False
-    while words:
-        assignment = _ENV_ASSIGN.fullmatch(words[0])
+    start = 0
+    while start < len(words):
+        word = words[start]
+        assignment = _ENV_ASSIGN.fullmatch(word)
         if assignment:
             environment[assignment[1]] = assignment[2]
-        elif prefixed and words[0] in _SUDO_VALUES:
-            words = words[1:]
-        elif words[0] not in _PREFIXES and not (prefixed and words[0].startswith("-")):
+        elif prefixed and word in _SUDO_VALUES:
+            start += 1
+        elif word not in _PREFIXES and not (prefixed and word.startswith("-")):
             break
         else:
             prefixed = True
-        words = words[1:]
+        start += 1
+    return environment, words[start:]
+
+
+def shell_scripts(command: str) -> Iterator[str]:
+    """Yield *command* and each script a shell in it runs, as in ``bash -c SCRIPT``."""
+    yield command
+    for words in segment_words(command):
+        script = shell_script(_unwrap(words)[1])
+        if script is not None:
+            yield from shell_scripts(script)
+
+
+def _installs(words: list[str]) -> Iterator[InstallTarget]:
+    environment, words = _unwrap(words)
     script = shell_script(words)
     if script is not None:
         yield from install_targets(script)
@@ -381,19 +429,21 @@ def _installs(words: list[str]) -> Iterator[InstallTarget]:
     repository = values.get("--git") or (f"https://github.com/{values['--github']}" if "--github" in values else "")
     if repository:
         # ``cargo add --git URL`` can leave the name out.
-        for name in packages or [""]:
-            if not name or _NAMES[manager.ecosystem].fullmatch(name):
-                target = _from_url(f"git+{repository.removeprefix('git+')}", name, manager.ecosystem, manager_name)
-                if target:
-                    yield target
+        names = [name for name in packages if _NAMES[manager.ecosystem].fullmatch(name)]
+        if packages and not names:
+            return
+        target = _from_url(
+            f"git+{repository.removeprefix('git+')}", names[0] if names else "", manager.ecosystem, manager_name,
+        )
+        if target:
+            yield target
+            yield from (replace(target, name=name) for name in names[1:])
         return
     version = _version(next((values[option] for option in ("-v", "--version", "--vers") if option in values), ""))
     for word in packages:
         target = _target(word, manager.ecosystem, manager_name, index)
         if target:
-            yield InstallTarget(
-                target.name, target.version or version, target.ecosystem, target.manager, target.source, target.host,
-            )
+            yield replace(target, version=target.version or version)
 
 
 def install_targets(command: str) -> list[InstallTarget]:
@@ -403,24 +453,49 @@ def install_targets(command: str) -> list[InstallTarget]:
     ))
 
 
-def is_named(target: InstallTarget, texts: Sequence[str]) -> bool:
-    """Return True when one of *texts* has the package's name as a whole word.
+# The start of a word that can be a name: ``lib`` in ``other/lib`` or ``@scope/lib`` is not one.
+_PROMPT_WORD = re.compile(r"(?<![\w.@/~-])~*([\w@][\w.@/~-]*)")
+_NAME_END = re.compile(r"[.@/~]|\Z")
+# A longer name is not looked for, so a prompt that is one long word stays cheap to read.
+_MAX_NAMED = 200
 
-    PyPI treats ``-``, ``_`` and ``.`` alike. A path such as a Go module or a
-    repository is also named by its last part.
-    """
+
+def _fold(name: str) -> str:
+    """Return *name* as PyPI compares it, where ``-``, ``_`` and ``.`` are alike."""
+    return re.sub(r"[-_.]+", "-", name)
+
+
+def _prompt_names(target: InstallTarget) -> list[tuple[bool, str]]:
+    """Return ``(folded, name)`` for each name a prompt can use for *target*."""
     names = [target.name]
     if "/" in target.name and not target.name.startswith("@"):
+        # A path such as a Go module or a repository is also named by its last part.
         parts = [part for part in target.name.split("/") if not re.fullmatch(r"v[0-9]+", part)]
         names.append(parts[-1])
-    for name in names:
-        words = re.split(r"[-_.]+", name) if target.ecosystem == "pypi" else [name]
-        pattern = re.compile(
-            r"(?<![\w.@/-])" + r"[-_.]+".join(map(re.escape, words)) + r"(?![\w-])", re.IGNORECASE,
-        )
-        if any(pattern.search(text) for text in texts):
-            return True
-    return False
+    folded = target.ecosystem == "pypi"
+    return [(folded, _fold(name.lower()) if folded else name.lower()) for name in names]
 
 
-__all__ = ["InstallTarget", "install_targets", "is_named"]
+def first_named(targets: Iterable[InstallTarget], prompts: Iterable[tuple[float, str]]) -> dict[InstallTarget, float]:
+    """Return the time of the first prompt that has each target's name as a whole word.
+
+    *prompts* are ``(time, text)``. A target no prompt names is left out. Each
+    prompt is read once, whatever the number of targets.
+    """
+    names = {target: _prompt_names(target) for target in targets}
+    wanted = {name for listed in names.values() for name in listed}
+    first: dict[tuple[bool, str], float] = {}
+    for time, text in prompts if wanted else ():
+        for word in set(_PROMPT_WORD.findall(text.lower())):
+            for end in _NAME_END.finditer(word):
+                if end.start() > _MAX_NAMED:
+                    break
+                name = word[:end.start()]
+                for key in ((False, name), (True, _fold(name))):
+                    if key in wanted and time < first.get(key, math.inf):
+                        first[key] = time
+    found = {target: [first[name] for name in listed if name in first] for target, listed in names.items()}
+    return {target: min(times) for target, times in found.items() if times}
+
+
+__all__ = ["UNKNOWN_HOST", "InstallTarget", "first_named", "install_targets", "shell_scripts"]

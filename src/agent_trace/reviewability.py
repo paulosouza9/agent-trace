@@ -100,7 +100,7 @@ from .external_evidence import (
 )
 from .health import CaptureMatrix, assess_session, detect_provider, load_capture_matrix
 from .inert import inert
-from .installed_packages import install_targets, is_named
+from .installed_packages import UNKNOWN_HOST, InstallTarget, first_named, install_targets, shell_scripts
 from .models import (
     EventType,
     SessionMeta,
@@ -1030,15 +1030,26 @@ def assess_rationale(sessions: Sequence[_Session]) -> Finding:
     return Finding("rationale", "missing", "high", source, detail, facts)
 
 
+def _install_result(command: str, outcome: tuple[str, int | None, str]) -> str:
+    """Return the result of the installs in a shell call with *outcome*.
+
+    As in Validation, the exit status is theirs only when the call is one
+    command or an ``&&`` chain that passed. That also holds for the script of
+    a ``bash -c``. ``!`` turns the exit status around.
+    """
+    for script in shell_scripts(command):
+        shape = _shell_shape(script)
+        if any(segment[0] == "!" for segment in shape.segments):
+            return "unknown"
+        outcome = _attribute(shape, outcome)
+    return outcome[0]
+
+
 def _installed_packages(sessions: Sequence[_Session]) -> list[dict[str, Any]]:
     """Return each package an install command named, with the prompt turn and result."""
-    roots = {session.session_id for session in _root_sessions(sessions)}
-    prompts = [
-        (event.timestamp, _prompt_text(event)) for session in sessions
-        if session.session_id in roots for event in session.events
-        if event.event_type == EventType.USER_PROMPT and not _app_generated(event)
-    ]
-    found: list[dict[str, Any]] = []
+    # A subagent's prompts are written by its parent, not by a person.
+    roots = {session.session_id for session in sessions if not session.is_subagent}
+    calls: list[tuple[str, TraceEvent, int | None, str, list[InstallTarget]]] = []
     for session in sessions:
         outcomes: dict[int, tuple[str, int | None, str]] | None = None
         turn = 0
@@ -1047,30 +1058,40 @@ def _installed_packages(sessions: Sequence[_Session]) -> list[dict[str, Any]]:
                 turn += 1
             if not _is_shell_call(event) or _is_apply_patch(event):
                 continue
-            targets = install_targets(call_command(event))
+            command = call_command(event)
+            targets = install_targets(command)
             if not targets:
                 continue
             if outcomes is None:
                 outcomes = _call_outcomes(session.events)[0]
-            before = [text for time, text in prompts if time <= event.timestamp]
-            found.extend(
-                {
-                    "name": target.name,
-                    "version": target.version,
-                    "ecosystem": target.ecosystem,
-                    "manager": target.manager,
-                    "source": target.source,
-                    "host": target.host,
-                    "named_in_prompt": is_named(target, before),
-                    # A subagent's prompts are written by its parent, not by a person.
-                    "turn": turn if session.session_id in roots and turn else None,
-                    "result": outcomes.get(index, ("unknown", None, ""))[0],
-                    "session_id": session.session_id,
-                    "event_id": event.event_id,
-                }
-                for target in targets
-            )
-    return found
+            result = _install_result(command, outcomes.get(index, ("unknown", None, "")))
+            calls.append((
+                session.session_id, event, turn if session.session_id in roots and turn else None, result, targets,
+            ))
+    named = first_named(
+        {target for *_, targets in calls for target in targets},
+        (
+            (event.timestamp, _prompt_text(event)) for session in sessions
+            if session.session_id in roots for event in session.events
+            if event.event_type == EventType.USER_PROMPT and not _app_generated(event)
+        ),
+    )
+    return [
+        {
+            "name": target.name,
+            "version": target.version,
+            "ecosystem": target.ecosystem,
+            "manager": target.manager,
+            "source": target.source,
+            "host": target.host,
+            "named_in_prompt": target in named and named[target] <= event.timestamp,
+            "turn": turn,
+            "result": result,
+            "session_id": session_id,
+            "event_id": event.event_id,
+        }
+        for session_id, event, turn, result, targets in calls for target in targets
+    ]
 
 
 def _commit_subject(message: str) -> str:
@@ -2286,7 +2307,9 @@ def _installed(finding: Finding, code: Callable[[str], str]) -> list[str]:
         packages.setdefault((item["name"], item["ecosystem"], item["host"]), []).append(item)
     listed = []
     for (name, _ecosystem, host), items in packages.items():
-        notes = [f"from {code(host)}"] if host else []
+        notes = []
+        if host:
+            notes.append("from an unknown source" if host == UNKNOWN_HOST else f"from {code(host)}")
         if not any(item["named_in_prompt"] for item in items):
             notes.append("not named in a prompt")
         if all(item["result"] == "failed" for item in items):

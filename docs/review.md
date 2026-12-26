@@ -316,17 +316,17 @@ Agents add packages nobody asked for, and a name can be one that does not exist
 or that someone else registered. Scope lists the packages the session's install
 commands name under `Packages the session installed`, with `not named in a
 prompt` when no earlier prompt has the name, `from HOST` when the package does
-not come from the default registry, and `failed` when no install of it
-succeeded. Each one is in `facts.installed_packages`:
+not come from the default registry, and `failed` when every install of it
+failed. Each one is in `facts.installed_packages`:
 
 | Field | Holds |
 |---|---|
 | `name`, `version` | as written in the command. `version` is empty when the command gives none. |
 | `ecosystem`, `manager` | `pypi`, `npm`, `cargo`, `go` or `rubygems`, and the tool, such as `pip` or `pnpm` |
-| `source`, `host` | `registry`, `git` or `url`, and the host when it is not the default registry. Never a path, user name or token from the URL. |
+| `source`, `host` | `registry`, `git` or `url`, and the host when it is not the default registry. `unknown` when the command sets another source without a host to read, such as `--index-url "$INDEX"` or a local folder. Never a path, user name or token from the URL. |
 | `named_in_prompt` | whether an earlier prompt from a person has the name as a whole word |
 | `turn` | how many prompts came before the command. `null` in a subagent. |
-| `result` | `passed`, `failed` or `unknown`, for the whole shell call |
+| `result` | `passed`, `failed` or `unknown`. A shell call that also runs other commands gives `unknown`, unless it is an `&&` chain that passed. |
 | `session_id`, `event_id` | the shell call |
 
 It does not change Scope's status, so no check result changes.
