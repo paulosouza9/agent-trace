@@ -335,8 +335,8 @@ Read are `pip install`, `uv add`, `uv pip install`, `poetry add`, `pdm add`,
 `pipenv install`, `npm install`, `pnpm add`, `yarn add`, `bun add`,
 `cargo add`, `cargo install`, `go get`, `go install`, `gem install` and
 `bundle add`, with their short forms. Not listed: packages that a file names, as
-in `pip install -r requirements.txt` or `npm ci`, a local path, a dry run, a name
-from a shell variable, one-off runs such as `npx` and `uvx`, and an install made
+in `pip install -r requirements.txt` or `npm ci`, a local path, a download link
+that does not end in a file name, a dry run, a name from a shell variable, one-off runs such as `npx` and `uvx`, and an install made
 by a script file. A registry set in a config file is not read either. A prompt that
 uses a package's name as an ordinary word, such as `is`, counts as naming it.
 
