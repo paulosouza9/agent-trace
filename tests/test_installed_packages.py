@@ -265,6 +265,7 @@ class TestReview(unittest.TestCase):
             ("pip install x", 1, "failed"), ("sudo pip install x", 1, "failed"), ("bash -lc 'pip install x'", 1, "failed"),
             ("cd web && npm i x", 0, "passed"), ("bash -lc 'cd web && npm i x'", 0, "passed"),
             ("pip install x && false", 1, "unknown"), ("pip install x || true", 0, "unknown"),
+            ("false && pip install x", 1, "unknown"),
             ("bash -lc 'pip install x && false'", 1, "unknown"), ("bash -lc 'pip install x || true'", 0, "unknown"),
             ("! pip install x", 0, "unknown"), ("pip install x", None, "unknown"),
         ):
